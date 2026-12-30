@@ -1,0 +1,1077 @@
+<!doctype html>
+<!--
+UNLOCK DULU - semua ada di file ini.
+Buka pakai Chrome: langsung jalan. Selama database belum disambungkan,
+data cuma tersimpan di HP/browser masing-masing.
+
+AKUN ADMIN (selama database belum disambungkan):
+  Buka halaman Masuk, username: Admin Unlock Dulu
+  Sandi yang pertama kali diketik jadi sandi admin.
+
+BIAR ONLINE (link bisa dibuka orang lain):
+1. console.firebase.google.com > buat project.
+2. Security > Authentication > Sign-in method: aktifkan Email/Password.
+3. Databases & Storage > Firestore > Add database > production mode.
+4. Security > Authentication > Users > Add user (akun admin, SEBELUM web disebar)
+   Email: adminunlockdulu@unlockdulu.local   Sandi: yang susah ditebak.
+   Login di web pakai username: Admin Unlock Dulu
+5. Firestore > Rules: hapus semua, tempel ATURAN di bawah, Publish.
+6. Project settings > Your apps > ikon web. Salin apiKey, authDomain,
+   projectId, appId ke FIREBASE_CONFIG (cari tulisan itu di file ini).
+7. Beri nama file ini index.html, masukkan ke ZIP, lalu upload ke hosting:
+   - app.netlify.com/drop, setelah jadi tekan "Make public" (alamat pakai #)
+   - atau Cloudflare Pages: Workers & Pages > Create application >
+     Drag and drop your files (alamat bersih seperti /home)
+
+===== ATURAN (salin mulai dari rules_version sampai sebelum garis penutup) =====
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Admin = akun yang dibuat manual di Firebase Console dengan email ini
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email == 'adminunlockdulu@unlockdulu.local';
+    }
+    function signedIn() { return request.auth != null; }
+    function validName(s) {
+      return s.matches('^[a-z0-9_.]{3,20}$') && !s.matches('.*admin.*');
+    }
+
+    match /usernames/{slug} {
+      allow get: if true;
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && (isAdmin() || validName(slug))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.slug == slug;
+    }
+
+    // Username permanen: setelah dibuat, hanya foto yang bisa diubah
+    match /users/{uid} {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['username','slug','photo','createdAt'])
+        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.slug)).data.uid == uid
+        && request.resource.data.photo == ''
+        && (isAdmin() || (request.resource.data.username == request.resource.data.slug
+                          && validName(request.resource.data.slug)));
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['photo'])
+        && request.resource.data.photo is string
+        && request.resource.data.photo.size() < 150000;
+    }
+
+    match /links/{code} {
+      allow get: if true;
+      allow list: if isAdmin() || (signedIn() && resource.data.owner == request.auth.uid);
+      // 3 tipe hasil unlock: link, Google Drive, file (maks 5 MB)
+      function validResult(d) {
+        return (d.type == 'link' && d.target.matches('^https?://.+'))
+          || (d.type == 'drive' && d.target.matches('^https://(drive|docs)[.]google[.]com/.+'))
+          || (d.type == 'file' && d.target == ''
+              && d.file.name is string && d.file.name.size() <= 100
+              && d.file.size is int && d.file.size <= 5242880
+              && d.file.parts is int && d.file.parts <= 7);
+      }
+      allow create: if signedIn()
+        && code.matches('^[a-z0-9-]{3,30}$')
+        && request.resource.data.keys().hasOnly(['title','type','target','file','tasks','owner','views','unlocks','createdAt'])
+        && request.resource.data.owner == request.auth.uid
+        && request.resource.data.views == 0
+        && request.resource.data.unlocks == 0
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 60
+        && validResult(request.resource.data)
+        && request.resource.data.tasks is list
+        && request.resource.data.tasks.size() >= 1
+        && request.resource.data.tasks.size() <= 5;
+      // Pengunjung hanya boleh menambah 1 hitungan
+      allow update: if
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['views'])
+          && request.resource.data.views == resource.data.views + 1)
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['unlocks'])
+          && request.resource.data.unlocks == resource.data.unlocks + 1);
+      allow delete: if signedIn() && resource.data.owner == request.auth.uid;
+    }
+
+    // Isi file hasil unlock, dipecah jadi beberapa potongan
+    match /links/{code}/parts/{n} {
+      allow get: if true;
+      allow create: if signedIn()
+        && getAfter(/databases/$(database)/documents/links/$(code)).data.owner == request.auth.uid
+        && getAfter(/databases/$(database)/documents/links/$(code)).data.type == 'file'
+        && n.matches('^[0-6]$')
+        && request.resource.data.keys().hasOnly(['data'])
+        && request.resource.data.data is bytes
+        && request.resource.data.data.size() <= 800000;
+      allow delete: if isAdmin()
+        || (signedIn() && get(/databases/$(database)/documents/links/$(code)).data.owner == request.auth.uid);
+    }
+
+    // Kunjungan harian (satu HP dihitung sekali sehari), hanya admin yang bisa membaca
+    match /visits/{day} {
+      allow read: if isAdmin();
+      allow create: if day.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.keys().hasOnly(['n'])
+        && request.resource.data.n == 1;
+      allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly(['n'])
+        && request.resource.data.n == resource.data.n + 1;
+    }
+
+    match /ratings/{uid} {
+      function validRating() {
+        return request.resource.data.stars is int
+          && request.resource.data.stars >= 1 && request.resource.data.stars <= 5
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 3000;
+      }
+      allow read: if true;
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['stars','text','updatedAt'])
+        && validRating();
+      allow update: if
+        (signedIn() && request.auth.uid == uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stars','text','updatedAt'])
+          && validRating())
+        || (isAdmin()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reply','replyBy','replyAt']));
+      allow delete: if isAdmin() || (signedIn() && request.auth.uid == uid);
+    }
+  }
+}
+===== AKHIR ATURAN =====
+-->
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Unlock Dulu</title>
+<meta name="description" content="Kunci link kamu. Pengunjung buka syaratnya dulu, baru bisa unlock.">
+<link rel="icon" href="data:image/jpeg;base64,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">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..900&display=swap">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
+<style>
+:root{--ink:#0d0b1e;--paper:#f1efff;--white:#fff;--blue:#3a4bff;--violet:#a64dff;--yellow:#ffd84d;--green:#54e39a;--red:#ff6673;--b:3px solid var(--ink);--sh:5px 5px 0 var(--ink)}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:Archivo,system-ui,sans-serif;background:var(--paper);color:var(--ink);line-height:1.5;min-height:100vh;overflow-wrap:anywhere}
+a{color:inherit}
+h1,h2,h3{line-height:1.1;font-stretch:118%;font-weight:850}
+h1{font-size:clamp(1.8rem,8vw,2.6rem)}
+h2{font-size:1.15rem}
+.muted{color:#56527a;font-size:.93rem}
+header{position:sticky;top:0;z-index:5;background:var(--white);border-bottom:var(--b);display:flex;align-items:center;justify-content:space-between;padding:10px 16px}
+.brand{display:flex;align-items:center;gap:10px;text-decoration:none;font-weight:900;font-stretch:120%;font-size:1.1rem}
+.brand img{width:40px;height:40px;border-radius:50%;border:var(--b)}
+main{max-width:580px;margin:0 auto;padding:22px 16px 60px;display:flex;flex-direction:column;gap:20px}
+.card{background:var(--white);border:var(--b);box-shadow:var(--sh);border-radius:6px;padding:18px;display:flex;flex-direction:column;gap:12px}
+.blue{background:var(--blue);color:#fff}
+.violet{background:var(--violet)}
+.yellow{background:var(--yellow)}
+.green{background:var(--green)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:9px;font:inherit;font-weight:800;border:var(--b);border-radius:5px;background:var(--white);color:var(--ink);padding:11px 16px;box-shadow:3px 3px 0 var(--ink);cursor:pointer;text-decoration:none;min-height:46px}
+.btn:active{transform:translate(3px,3px);box-shadow:none}
+.btn.primary{background:var(--blue);color:#fff}
+.btn.yellow{background:var(--yellow)}
+.btn.green{background:var(--green)}
+.btn.red{background:var(--red)}
+.btn.full{width:100%}
+.btn.sq{width:46px;padding:0}
+.btn:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
+:focus-visible{outline:3px solid var(--violet);outline-offset:3px}
+label{font-weight:750;font-size:.93rem;display:flex;flex-direction:column;gap:5px}
+.field{display:flex;align-items:center;border:var(--b);border-radius:5px;background:#fff}
+.field i{width:44px;text-align:center}
+.field input,.field textarea{flex:1;min-width:0;border:0;background:transparent;font:inherit;padding:11px 10px 11px 0;color:var(--ink)}
+.field:focus-within{box-shadow:3px 3px 0 var(--violet)}
+.field input:focus,.field textarea:focus{outline:0}
+.field textarea{padding:11px;resize:vertical;min-height:110px}
+.group{display:flex;flex-direction:column;gap:5px;font-weight:750;font-size:.93rem}
+.eye{flex:none;width:46px;align-self:stretch;border:0;background:transparent;color:var(--ink);font-size:1rem;cursor:pointer}
+input::-ms-reveal{display:none}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.between{justify-content:space-between}
+.grow{flex:1;min-width:0}
+.ico{width:48px;height:48px;flex:none;display:grid;place-items:center;border:var(--b);border-radius:5px;background:#fff;font-size:1.35rem;color:var(--ink);overflow:hidden;position:relative}
+.ico img{position:absolute;width:26px;height:26px;background:#fff}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.stat{border:var(--b);border-radius:5px;background:#fff;color:var(--ink);padding:10px;box-shadow:3px 3px 0 var(--ink)}
+.stat b{display:block;font-size:1.7rem;font-stretch:120%;font-weight:900;line-height:1.2}
+.stat span{font-size:.8rem;font-weight:700}
+.avatar{width:46px;height:46px;border-radius:50%;border:var(--b);object-fit:cover;flex:none;background:var(--violet);display:grid;place-items:center;font-weight:900;color:#fff;text-transform:uppercase}
+.avatar.big{width:110px;height:110px;font-size:2.4rem}
+.stars{display:flex;gap:4px;color:var(--ink)}
+.stars button{background:none;border:0;font-size:2rem;cursor:pointer;color:var(--violet);padding:4px}
+.reply{border:var(--b);border-radius:5px;background:var(--paper);padding:12px;display:flex;flex-direction:column;gap:8px}
+.step{display:flex;gap:12px;align-items:center;border:var(--b);border-radius:6px;background:#fff;padding:10px;box-shadow:3px 3px 0 var(--ink)}
+.step.done{background:var(--green)}
+.lock{width:130px;height:130px;margin:0 auto;border:var(--b);border-radius:50%;background:#fff;box-shadow:var(--sh);display:grid;place-items:center;font-size:4rem;position:relative}
+.lock img{position:absolute;width:64px;height:64px;background:#fff}
+.badge{position:absolute;right:-8px;bottom:-4px;width:52px;height:52px;border:var(--b);border-radius:50%;background:var(--violet);color:#fff;display:grid;place-items:center;font-size:1.4rem}
+.lock.open{animation:pop .5s}
+.lock.open .badge{background:var(--green);color:var(--ink)}
+@keyframes pop{40%{transform:scale(1.15) rotate(-8deg)}}
+.center{text-align:center;align-items:center;justify-content:center}
+.bar{height:16px;border:var(--b);border-radius:4px;background:#fff;overflow:hidden}
+.bar div{height:100%;background:var(--blue)}
+.overlay{position:fixed;inset:0;background:rgba(13,11,30,.72);z-index:20;display:flex;align-items:center;justify-content:center;padding:18px}
+.overlay .card{width:100%;max-width:380px;max-height:100%;overflow:auto}
+.drawer{position:fixed;inset:0 0 0 auto;width:min(300px,85vw);background:#fff;border-left:var(--b);z-index:15;padding:14px;display:flex;flex-direction:column;gap:10px;overflow:auto;transform:translateX(105%);visibility:hidden;transition:transform .2s,visibility .2s}
+.drawer.on{transform:none;visibility:visible}
+.drawer .btn{justify-content:flex-start}
+.drawer .btn.sq{justify-content:center}
+.drawer .btn i,.drawer .btn img{width:22px;text-align:center}
+.shade{position:fixed;inset:0;background:rgba(13,11,30,.5);z-index:14;display:none}
+.shade.on{display:block}
+#toast{position:fixed;left:16px;right:16px;bottom:18px;max-width:460px;margin:0 auto;z-index:30;background:var(--ink);color:#fff;border-radius:6px;padding:12px 16px;font-weight:700;display:none}
+.chart{display:grid;grid-template-columns:repeat(7,minmax(0,1fr))}
+.col{display:flex;flex-direction:column;align-items:center;gap:4px;border:0;background:none;font:inherit;color:var(--ink);cursor:pointer}
+.col b{font-size:.8rem;height:1.5em}
+.plot{width:100%;height:110px;display:flex;align-items:flex-end;justify-content:center;border-bottom:var(--b)}
+.plot span{width:22px;background:var(--blue);border-radius:4px 4px 0 0}
+.col small{font-weight:700}
+table{width:100%;border-collapse:collapse;font-size:.86rem;font-variant-numeric:tabular-nums;overflow-wrap:normal}
+th,td{padding:6px 0 6px 6px;text-align:right;border-bottom:1px solid #dcd9f2}
+th:first-child,td:first-child{text-align:left;padding-left:0}
+#splash{position:fixed;inset:0;z-index:25;background:var(--paper);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;text-align:center}
+#splash img{width:130px;height:130px;border-radius:50%;border:var(--b);box-shadow:var(--sh);animation:denyut 1s ease-in-out infinite}
+#splash b{font-size:1.5rem;font-weight:900;font-stretch:120%}
+#splash .bar{width:220px}
+#splash .bar div{animation:isi 3s ease-in-out both}
+#splash small{animation:muncul 0s 12s both}
+@keyframes denyut{50%{transform:scale(1.08)}}
+@keyframes isi{from{width:0}to{width:100%}}
+@keyframes muncul{from{visibility:hidden}}
+.seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.seg label{position:relative;cursor:pointer}
+.seg input{position:absolute;opacity:0;width:1px;height:1px}
+.seg span{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;text-align:center;line-height:1.2;min-height:74px;border:var(--b);border-radius:5px;background:#fff;box-shadow:3px 3px 0 var(--ink)}
+.seg span i{font-size:1.4rem}
+.seg input:checked+span{background:var(--blue);color:#fff}
+.seg input:focus-visible+span{outline:3px solid var(--violet);outline-offset:3px}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div id="splash" role="status">
+  <img src="data:image/jpeg;base64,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" alt="">
+  <b>Unlock Dulu</b>
+  <div class="bar"><div></div></div>
+  <span>Tunggu sebentar...</span>
+  <small>Kalau layar ini tidak hilang, buka file ini pakai Chrome.</small>
+</div>
+<div id="app"><main>Memuat... Kalau tulisan ini tidak hilang, buka file ini pakai Chrome.</main></div>
+<div id="toast" role="status"></div>
+
+<script type="module">
+/* =========================================================
+   1. ISI INI DARI FIREBASE (lihat petunjuk di paling atas file)
+   Kalau masih kosong, data cuma tersimpan di HP/browser masing-masing.
+   ========================================================= */
+const FIREBASE_CONFIG = {
+  apiKey: "",
+  authDomain: "",
+  projectId: "",
+  appId: ""
+};
+
+const LOGO = "data:image/jpeg;base64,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";
+const TIKTOK = "https://www.tiktok.com/@_27.fatzx";
+const DONATE = "https://sociabuzz.com/fatyzx/tribe";
+const DOMAIN = "@unlockdulu.local";
+const ADMIN_SLUG = "adminunlockdulu";
+const ADMIN_NAME = "Admin Unlock Dulu";
+const WAIT = 8; // detik menunggu tiap syarat
+const MAX_FILE = 5 * 1024 * 1024, PART = 800000; // batas file 5 MB, disimpan per potongan
+const LOADING = 3000; // lama layar loading saat masuk web (milidetik)
+
+const LOCAL = !FIREBASE_CONFIG.apiKey;
+// false = alamat bersih (/home), true = pakai # (/#/home). Diatur otomatis saat web dibuka.
+let HASH = true;
+
+/* ---------- alat bantu ---------- */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fail = m => { throw new Error(m); };
+const slugOf = n => n.trim().replace(/^@/, "").replace(/\s+/g, "").toLowerCase();
+const words = t => t.trim().split(/\s+/).filter(Boolean).length;
+const dayKey = t => { const d = new Date(t); return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, "0")).join("-"); };
+const mem = {};
+const ls = {
+  get(k){ try { return localStorage.getItem(k) ?? mem[k] ?? null; } catch { return mem[k] ?? null; } },
+  set(k,v){ mem[k] = v; try { localStorage.setItem(k,v); } catch {} }
+};
+function toast(m){
+  const t = $("#toast"); t.textContent = m; t.style.display = "block";
+  clearTimeout(t._x); t._x = setTimeout(() => t.style.display = "none", 3500);
+}
+function safeUrl(v){
+  let s = String(v || "").trim(); if (!s) return null;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) s = "https://" + s;
+  try { const u = new URL(s); return /^https?:$/.test(u.protocol) && u.hostname.includes(".") ? u.href : null; }
+  catch { return null; }
+}
+function checkNewName(name){
+  if (slugOf(name) === ADMIN_SLUG) fail("Akun admin tidak lewat Daftar. Buka halaman Masuk.");
+  const n = name.trim().replace(/^@/, "").toLowerCase();
+  if (!/^[a-z0-9_.]{3,20}$/.test(n)) fail("Username 3-20 karakter: huruf, angka, titik, atau _ (tanpa spasi).");
+  if (/^\.|\.$|\.\./.test(n)) fail("Titik tidak boleh di awal, di akhir, atau dobel.");
+  if (n.includes("admin")) fail("Username tidak boleh mengandung kata admin.");
+  return n;
+}
+function explain(e){
+  const c = e.code || "";
+  if (/invalid-credential|wrong-password|user-not-found|invalid-login/.test(c)) return "Username atau sandi salah.";
+  if (c.includes("email-already-in-use")) return "Username sudah dipakai.";
+  if (c.includes("invalid-email")) return "Username tidak valid.";
+  if (c.includes("weak-password")) return "Sandi minimal 6 karakter.";
+  if (c.includes("too-many-requests")) return "Terlalu banyak percobaan. Tunggu sebentar.";
+  if (c.includes("permission-denied")) return "Ditolak oleh aturan database.";
+  if (c.includes("network")) return "Koneksi internet bermasalah.";
+  return e.message || "Terjadi kesalahan.";
+}
+
+/* ---------- platform & ikon ---------- */
+const PLATFORMS = [
+  [["youtube.com","youtu.be"],"YouTube","fa-brands fa-youtube","#e60000"],
+  [["tiktok.com"],"TikTok","fa-brands fa-tiktok","#0d0b1e"],
+  [["instagram.com"],"Instagram","fa-brands fa-instagram","#d62976"],
+  [["wa.me","whatsapp.com"],"WhatsApp","fa-brands fa-whatsapp","#128c4a"],
+  [["t.me","telegram.me","telegram.org"],"Telegram","fa-brands fa-telegram","#1d8fd1"],
+  [["discord.gg","discord.com"],"Discord","fa-brands fa-discord","#5865f2"],
+  [["facebook.com","fb.com","fb.watch"],"Facebook","fa-brands fa-facebook","#1877f2"],
+  [["x.com","twitter.com"],"X","fa-brands fa-x-twitter","#0d0b1e"],
+  [["twitch.tv"],"Twitch","fa-brands fa-twitch","#9146ff"],
+  [["spotify.com"],"Spotify","fa-brands fa-spotify","#15833d"],
+  [["github.com"],"GitHub","fa-brands fa-github","#0d0b1e"],
+  [["drive.google.com","docs.google.com"],"Google Drive","fa-brands fa-google-drive","#1a73e8"],
+  [["play.google.com"],"Play Store","fa-brands fa-google-play","#0b7a5b"],
+  [["mediafire.com","mega.nz","sfile.mobi"],"File","fa-solid fa-file-arrow-down","#3a4bff"]
+];
+function platform(url){
+  let host = "";
+  try { host = new URL(url).hostname.replace(/^www\./, ""); } catch {}
+  for (const [domains, name, icon, color] of PLATFORMS)
+    if (domains.some(d => host === d || host.endsWith("." + d))) return {name, icon, color, host};
+  return {name: host || "Link", icon: "fa-solid fa-globe", color: "#0d0b1e", host, favicon: true};
+}
+const favicon = host => `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64`;
+const icoBox = p => `<span class="ico" style="color:${p.color}" title="${esc(p.name)}"><i class="${p.icon}"></i>${
+  p.favicon && p.host ? `<img src="${favicon(p.host)}" alt="" onerror="this.remove()">` : ""}</span>`;
+const platIcon = url => icoBox(platform(url));
+const FILE_ICONS = [[/\.(zip|rar|7z)$/i,"fa-solid fa-file-zipper"], [/\.apk$/i,"fa-brands fa-android"], [/\.pdf$/i,"fa-solid fa-file-pdf"],
+  [/\.(png|jpe?g|gif|webp)$/i,"fa-solid fa-file-image"], [/\.(mp4|mkv|mov|webm)$/i,"fa-solid fa-file-video"], [/\.(mp3|wav|m4a|ogg)$/i,"fa-solid fa-file-audio"]];
+function destination(l){ // ikon hasil unlock
+  if (l.type === "file") return {name: "File", icon: FILE_ICONS.find(([r]) => r.test(l.file?.name || ""))?.[1] || "fa-solid fa-file", color: "#3a4bff"};
+  return platform(l.target || "");
+}
+const fmtSize = n => n < 1048576 ? Math.max(1, Math.round(n / 1024)) + " KB" : (n / 1048576).toFixed(1).replace(".", ",") + " MB";
+const cleanName = n => String(n || "").replace(/[\\\/:*?"<>|\x00-\x1f]/g, "_").slice(-100) || "file";
+const isDrive = u => { try { return ["drive.google.com","docs.google.com"].includes(new URL(u).hostname); } catch { return false; } };
+const typeText = l => l.type === "file" ? `File ${l.file?.name}, ${fmtSize(l.file?.size || 0)}` : l.type === "drive" ? "Google Drive" : "Link " + destination(l).name;
+
+function taskLabel(url){
+  const p = platform(url);
+  if (p.name === "YouTube") return /\/(@|channel\/|c\/|user\/)/.test(url) ? "Subscribe channel YouTube" : "Tonton video YouTube";
+  if (["TikTok","Instagram","X","Twitch","GitHub"].includes(p.name)) return "Follow " + p.name;
+  if (["WhatsApp","Telegram","Discord"].includes(p.name)) return "Gabung " + p.name;
+  return "Kunjungi " + p.name;
+}
+const donateIcon = `<img src="${favicon("sociabuzz.com")}" alt="Sociabuzz" width="22" height="22" onerror="this.outerHTML='<i class=\\'fa-solid fa-heart\\'></i>'">`;
+
+/* ---------- DATABASE: DI PERANGKAT ---------- */
+const files = (() => { // file disimpan di IndexedDB; kalau diblokir, di memori
+  const spare = new Map();
+  const open = () => new Promise((res, rej) => { const r = indexedDB.open("ud_files", 1); r.onupgradeneeded = () => r.result.createObjectStore("f"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  const run = async (mode, fn) => { const x = await open(); return new Promise((res, rej) => { const tx = x.transaction("f", mode), q = fn(tx.objectStore("f")); tx.oncomplete = () => res(q.result); tx.onerror = tx.onabort = () => rej(tx.error); }); };
+  return {
+    async put(k, v){ try { await run("readwrite", s => s.put(v, k)); } catch { spare.set(k, v); } },
+    async get(k){ try { return (await run("readonly", s => s.get(k))) || spare.get(k) || null; } catch { return spare.get(k) || null; } },
+    async del(k){ spare.delete(k); try { await run("readwrite", s => s.delete(k)); } catch {} }
+  };
+})();
+function localStore(){
+  const load = () => JSON.parse(ls.get("ud_data") || ls.get("ud_demo") || '{"users":{},"links":{},"ratings":{},"session":null}');
+  const save = d => ls.set("ud_data", JSON.stringify(d));
+  const edit = fn => { const d = load(); const r = fn(d); save(d); return r; };
+  let notify;
+  const current = () => {
+    const d = load(), u = d.users[d.session];
+    return u ? {uid: d.session, username: u.username, photo: u.photo, isAdmin: d.session === ADMIN_SLUG} : null;
+  };
+  const enter = uid => { edit(d => d.session = uid); notify(current()); };
+  return {
+    async init(cb){ notify = cb; cb(current()); },
+    async register(name, pw){
+      const s = checkNewName(name);
+      if (pw.length < 6) fail("Sandi minimal 6 karakter.");
+      edit(d => { if (d.users[s]) fail("Username sudah dipakai."); d.users[s] = {username: s, photo: "", pw, createdAt: Date.now()}; });
+      enter(s);
+    },
+    async login(name, pw){
+      const s = slugOf(name), d = load();
+      if (s === ADMIN_SLUG && !d.users[s]) {
+        if (pw.length < 6) fail("Sandi minimal 6 karakter.");
+        edit(x => x.users[s] = {username: ADMIN_NAME, photo: "", pw, createdAt: Date.now()});
+      } else if (!d.users[s] || d.users[s].pw !== pw) fail("Username atau sandi salah.");
+      enter(s);
+    },
+    async logout(){ enter(null); },
+    async changePassword(old, neu){
+      if (neu.length < 6) fail("Sandi minimal 6 karakter.");
+      edit(d => { const u = d.users[d.session]; if (u.pw !== old) fail("Sandi lama salah."); u.pw = neu; });
+    },
+    async setPhoto(p){ edit(d => d.users[d.session].photo = p); notify(current()); },
+    async getUser(uid){ const u = load().users[uid]; return u ? {username: u.username, photo: u.photo} : {username: "pengguna", photo: ""}; },
+    async createLink(code, data, file){
+      if (load().links[code]) fail("Nama link sudah dipakai.");
+      if (file) await files.put(code, file);
+      edit(d => d.links[code] = {...data, owner: d.session, views: 0, unlocks: 0, createdAt: Date.now()});
+    },
+    async getFile(code){ return await files.get(code) || fail("File tidak ada di HP ini."); },
+    async getLink(code){ const l = load().links[code]; return l ? {code, ...l} : null; },
+    async myLinks(){ const d = load(); return Object.entries(d.links).filter(([,l]) => l.owner === d.session).map(([code,l]) => ({code, ...l})).sort((a,b) => b.createdAt - a.createdAt); },
+    async deleteLink(code){ edit(d => delete d.links[code]); await files.del(code); },
+    async bump(code, field){ edit(d => { if (d.links[code]) d.links[code][field]++; }); },
+    async ratings(){ return Object.entries(load().ratings).map(([uid,r]) => ({uid, ...r})).sort((a,b) => b.updatedAt - a.updatedAt); },
+    async saveRating(r){ edit(d => d.ratings[d.session] = {...d.ratings[d.session], ...r, updatedAt: Date.now()}); },
+    async reply(uid, text){ edit(d => Object.assign(d.ratings[uid], {reply: text, replyBy: d.session, replyAt: Date.now()})); },
+    async deleteRating(uid){ edit(d => delete d.ratings[uid]); },
+    async visit(day){ edit(d => { (d.visits ||= {})[day] = (d.visits[day] || 0) + 1; }); },
+    async stats(){
+      const d = load();
+      return {users: Object.entries(d.users).map(([uid,u]) => ({uid, username: u.username, photo: u.photo, createdAt: u.createdAt})),
+        links: Object.values(d.links), ratings: Object.values(d.ratings), visits: d.visits || {}};
+    }
+  };
+}
+
+/* ---------- DATABASE: FIREBASE (ONLINE) ---------- */
+async function firebaseStore(){
+  const V = "https://www.gstatic.com/firebasejs/10.12.2/";
+  const [A, AU, F] = await Promise.all([import(V+"firebase-app.js"), import(V+"firebase-auth.js"), import(V+"firebase-firestore.js")]);
+  const app = A.initializeApp(FIREBASE_CONFIG);
+  const auth = AU.getAuth(app), db = F.getFirestore(app);
+  const ref = (c, id) => F.doc(db, c, id);
+  const data = async (c, id) => { const s = await F.getDoc(ref(c, id)); return s.exists() ? s.data() : null; };
+  const cache = {};
+  let notify, busy = false;
+
+  async function claim(slug, username){
+    if (await data("usernames", slug)) fail("Username sudah dipakai.");
+    const uid = auth.currentUser.uid, batch = F.writeBatch(db);
+    batch.set(ref("usernames", slug), {uid});
+    batch.set(ref("users", uid), {username, slug, photo: "", createdAt: Date.now()});
+    await batch.commit();
+  }
+  async function refresh(){
+    const u = auth.currentUser;
+    if (!u) return notify(null);
+    const isAdmin = u.email === ADMIN_SLUG + DOMAIN;
+    let p = await data("users", u.uid);
+    if (!p) { // login pertama admin, atau daftar yang sempat terputus
+      const slug = u.email.split("@")[0];
+      try { await claim(slug, isAdmin ? ADMIN_NAME : slug); p = await data("users", u.uid); }
+      catch (e) { toast(explain(e)); await AU.signOut(auth); return; }
+    }
+    cache[u.uid] = p;
+    notify({uid: u.uid, username: p.username, photo: p.photo || "", isAdmin});
+  }
+  async function quietly(fn){ busy = true; try { await fn(); } finally { busy = false; await refresh(); } }
+
+  return {
+    async init(cb){ notify = cb; AU.onAuthStateChanged(auth, () => { if (!busy) refresh().catch(e => { toast(explain(e)); cb(null); }); }); },
+    async register(name, pw){
+      const s = checkNewName(name);
+      if (await data("usernames", s)) fail("Username sudah dipakai.");
+      await quietly(async () => {
+        const c = await AU.createUserWithEmailAndPassword(auth, s + DOMAIN, pw);
+        try { await claim(s, s); } catch (e) { await AU.deleteUser(c.user); throw e; }
+      });
+    },
+    async login(name, pw){ await AU.signInWithEmailAndPassword(auth, slugOf(name) + DOMAIN, pw); },
+    async logout(){ await AU.signOut(auth); },
+    async changePassword(old, neu){
+      const u = auth.currentUser;
+      await AU.reauthenticateWithCredential(u, AU.EmailAuthProvider.credential(u.email, old));
+      await AU.updatePassword(u, neu);
+    },
+    async setPhoto(photo){ await F.updateDoc(ref("users", auth.currentUser.uid), {photo}); delete cache[auth.currentUser.uid]; await refresh(); },
+    async getUser(uid){ return cache[uid] ||= (await data("users", uid)) || {username: "pengguna", photo: ""}; },
+    async createLink(code, d, file){
+      if (await data("links", code)) fail("Nama link sudah dipakai.");
+      const batch = F.writeBatch(db);
+      batch.set(ref("links", code), {...d, owner: auth.currentUser.uid, views: 0, unlocks: 0, createdAt: Date.now()});
+      if (file) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        for (let i = 0; i < d.file.parts; i++) batch.set(F.doc(db, "links", code, "parts", String(i)), {data: F.Bytes.fromUint8Array(bytes.slice(i * PART, (i + 1) * PART))});
+      }
+      await batch.commit();
+    },
+    async getFile(code, meta){
+      const parts = await Promise.all([...Array(meta.parts)].map((_, i) => F.getDoc(F.doc(db, "links", code, "parts", String(i)))));
+      if (parts.some(p => !p.exists())) fail("File tidak lengkap.");
+      return new Blob(parts.map(p => p.data().data.toUint8Array()));
+    },
+    async getLink(code){ const l = await data("links", code); return l ? {code, ...l} : null; },
+    async myLinks(){
+      const s = await F.getDocs(F.query(F.collection(db, "links"), F.where("owner", "==", auth.currentUser.uid)));
+      return s.docs.map(d => ({code: d.id, ...d.data()})).sort((a,b) => b.createdAt - a.createdAt);
+    },
+    async deleteLink(code){
+      const l = await data("links", code), batch = F.writeBatch(db);
+      for (let i = 0; i < (l?.file?.parts || 0); i++) batch.delete(F.doc(db, "links", code, "parts", String(i)));
+      batch.delete(ref("links", code));
+      await batch.commit();
+    },
+    async bump(code, field){ await F.updateDoc(ref("links", code), {[field]: F.increment(1)}); },
+    async ratings(){
+      const s = await F.getDocs(F.query(F.collection(db, "ratings"), F.orderBy("updatedAt", "desc"), F.limit(50)));
+      return s.docs.map(d => ({uid: d.id, ...d.data()}));
+    },
+    async saveRating(r){ await F.setDoc(ref("ratings", auth.currentUser.uid), {...r, updatedAt: Date.now()}, {merge: true}); },
+    async reply(uid, text){ await F.updateDoc(ref("ratings", uid), {reply: text, replyBy: auth.currentUser.uid, replyAt: Date.now()}); },
+    async deleteRating(uid){ await F.deleteDoc(ref("ratings", uid)); },
+    async visit(day){ await F.setDoc(ref("visits", day), {n: F.increment(1)}, {merge: true}); },
+    async stats(){
+      const all = async c => (await F.getDocs(F.collection(db, c))).docs;
+      const [u, l, r, v] = await Promise.all([all("users"), all("links"), all("ratings"), all("visits")]);
+      return {users: u.map(d => ({uid: d.id, ...d.data()})), links: l.map(d => d.data()), ratings: r.map(d => d.data()),
+        visits: Object.fromEntries(v.map(d => [d.id, d.data().n]))};
+    }
+  };
+}
+
+/* ---------- router ---------- */
+let db, me = null, token = 0, popupShown = false, nextPath = null, timer = null;
+// halaman aktif disimpan sendiri, supaya tetap jalan walau preview memblokir perubahan alamat
+const readLocation = () => (HASH || location.hash.startsWith("#/") ? location.hash.slice(1) : location.pathname) || "/";
+const clean = p => p.replace(/\/index\.html$/, "/").replace(/(.)\/+$/, "$1");
+let route = readLocation();
+const path = () => clean(route);
+// alamat bersih cuma bisa kalau hosting mengarahkan semua alamat ke index.html (file _redirects)
+async function detectRouting(){
+  if (!/^https?:$/.test(location.protocol)) return; // dibuka dari file atau preview
+  if (/^\/(login|daftar|dashboard|home|riwayat|rating|fitur|menu|profil|admin|u\/[a-z0-9-]+)\/?$/i.test(location.pathname)) HASH = false;
+  else try { HASH = !(await fetch("/cek-alamat", {method: "HEAD", cache: "no-store"})).ok; } catch {}
+  route = readLocation();
+}
+const href = p => HASH ? "#" + p : p;
+const shareUrl = code => (HASH ? location.href.split("#")[0] + "#" : location.origin) + "/u/" + code;
+function go(p, replace){
+  route = p;
+  try { history[replace ? "replaceState" : "pushState"]({}, "", href(p)); } catch {}
+  render();
+}
+// tombol mata: lihat / tutup sandi
+document.addEventListener("mousedown", e => { if (e.target.closest("[data-eye]")) e.preventDefault(); }); // keyboard HP tetap terbuka
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-eye]"); if (!b) return;
+  const box = $("input", b.parentElement), show = box.type === "password";
+  box.type = show ? "text" : "password";
+  b.setAttribute("aria-label", show ? "Tutup sandi" : "Lihat sandi");
+  b.innerHTML = `<i class="fa-solid ${show ? "fa-eye-slash" : "fa-eye"}"></i>`;
+});
+document.addEventListener("click", e => {
+  const a = e.target.closest("a[data-link]");
+  if (a && !e.ctrlKey && !e.metaKey) { e.preventDefault(); go(a.dataset.link); }
+});
+document.addEventListener("keydown", e => { if (e.key === "Escape") $$(".drawer, .shade").forEach(x => x.classList.remove("on")); });
+["popstate", "hashchange"].forEach(ev => addEventListener(ev, () => {
+  if (clean(readLocation()) === path()) return;
+  route = readLocation(); render();
+}));
+
+const link = (p, html, cls = "") => `<a class="${cls}" data-link="${p}" href="${href(p)}">${html}</a>`;
+const avatar = (u, admin, cls = "") => {
+  const src = u?.photo?.startsWith("data:image/") ? u.photo : admin ? LOGO : "";
+  return src ? `<img class="avatar ${cls}" src="${esc(src)}" alt="">` : `<span class="avatar ${cls}">${esc((u?.username || "?")[0])}</span>`;
+};
+
+/* ---------- kerangka halaman ---------- */
+function shell(content, bare){
+  const item = (p, icon, text) => link(p, `<i class="fa-solid ${icon}"></i>${text}`, "btn full" + (path() === p ? " primary" : ""));
+  $("#app").innerHTML = `
+    <header>
+      ${link("/", `<img src="${LOGO}" alt="">Unlock Dulu`, "brand")}
+      ${bare ? "" : `<button class="btn sq" id="burger" aria-label="Buka menu"><i class="fa-solid fa-bars"></i></button>`}
+    </header>
+    <main>${content}</main>
+    <div class="shade"></div>
+    <nav class="drawer">
+      <div class="row between">
+        <div class="row">${me ? avatar(me, me.isAdmin) + `<b>${esc(me.username)}</b>` : "<h2>Menu</h2>"}</div>
+        <button class="btn sq" id="close" aria-label="Tutup menu"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      ${me ? item("/dashboard","fa-gauge","Dashboard") + (me.isAdmin ? item("/admin","fa-chart-column","Panel admin") : "") + item("/home","fa-link","Buat link") + item("/riwayat","fa-clock-rotate-left","Riwayat") : ""}
+      ${item("/rating","fa-star","Rating web")}${item("/fitur","fa-bolt","Fitur")}
+      ${me ? item("/profil","fa-user","Profil") + `<button class="btn full red" id="logout"><i class="fa-solid fa-right-from-bracket"></i>Keluar</button>`
+           : item("/login","fa-right-to-bracket","Masuk") + item("/daftar","fa-user-plus","Daftar")}
+      <a class="btn full" href="${TIKTOK}" target="_blank" rel="noopener"><i class="fa-brands fa-tiktok"></i>TikTok</a>
+      <a class="btn full yellow" href="${DONATE}" target="_blank" rel="noopener">${donateIcon}Donate</a>
+    </nav>`;
+  const toggle = on => { $(".drawer").classList.toggle("on", on); $(".shade").classList.toggle("on", on); };
+  $("#burger")?.addEventListener("click", () => toggle(true));
+  $("#close").onclick = $(".shade").onclick = () => toggle(false);
+  $$(".drawer a[data-link]").forEach(a => a.addEventListener("click", () => toggle(false)));
+  $("#logout")?.addEventListener("click", async () => { await db.logout(); });
+  scrollTo(0, 0);
+}
+
+function popup(){
+  popupShown = true;
+  const el = document.createElement("div");
+  el.className = "overlay";
+  el.innerHTML = `<div class="card center" role="dialog" aria-modal="true" aria-label="Dukung Unlock Dulu">
+    <img src="${LOGO}" alt="" width="90" height="90" style="border-radius:50%;border:var(--b)">
+    <h2>Dukung kami dulu, yuk</h2>
+    <p class="muted">Follow TikTok kami atau kirim donasi biar web ini terus jalan.</p>
+    <a class="btn full primary" href="${TIKTOK}" target="_blank" rel="noopener"><i class="fa-brands fa-tiktok"></i>Follow TikTok</a>
+    <a class="btn full yellow" href="${DONATE}" target="_blank" rel="noopener">${donateIcon}Donate di Sociabuzz</a>
+    <button class="btn full" disabled></button></div>`;
+  document.body.append(el);
+  const btn = $("button", el), end = Date.now() + 5000;
+  const tick = () => {
+    const s = Math.ceil((end - Date.now()) / 1000);
+    if (s > 0) { btn.innerHTML = `<i class="fa-solid fa-hourglass-half"></i>Tutup dalam ${s} detik`; setTimeout(tick, 250); }
+    else { btn.disabled = false; btn.innerHTML = `<i class="fa-solid fa-xmark"></i>Tutup`; }
+  };
+  tick();
+  btn.onclick = () => el.remove();
+}
+
+/* form: kunci tombol selama proses, tampilkan error */
+function onSubmit(form, fn){
+  form.addEventListener("submit", async e => {
+    e.preventDefault();
+    const b = $("[type=submit]", form); b.disabled = true;
+    try { await fn(Object.fromEntries(new FormData(form)), form); }
+    catch (err) { toast(explain(err)); }
+    finally { b.disabled = false; }
+  });
+}
+function input(name, icon, label, type = "text", extra = ""){
+  const box = `<i class="fa-solid ${icon}"></i><input name="${name}" type="${type}" ${extra}`;
+  if (type !== "password") return `<label>${label}<span class="field">${box}></span></label>`;
+  return `<div class="group"><label for="f-${name}">${label}</label><span class="field">${box} id="f-${name}" autocapitalize="none" autocorrect="off" spellcheck="false"><button type="button" class="eye" data-eye aria-label="Lihat sandi"><i class="fa-solid fa-eye"></i></button></span></div>`;
+}
+
+/* ---------- halaman ---------- */
+function authPage(daftar){
+  shell(`
+    <div><h1>${daftar ? "Buat akun" : "Masuk dulu"}</h1>
+      <p class="muted">Kunci link kamu, biar pengunjung buka syaratnya dulu.</p></div>
+    <form class="card">
+      ${input("u","fa-user","Username","text",'required autocomplete="username" autocapitalize="none"')}
+      ${input("p","fa-lock","Sandi","password",`required autocomplete="${daftar ? "new-password" : "current-password"}"`)}
+      ${daftar ? `<p class="muted"><i class="fa-solid fa-circle-info"></i> Username tidak bisa diganti setelah daftar.</p>` : ""}
+      <button type="submit" class="btn full primary"><i class="fa-solid ${daftar ? "fa-user-plus" : "fa-right-to-bracket"}"></i>${daftar ? "Daftar" : "Masuk"}</button>
+    </form>
+    <p class="center">${daftar ? "Sudah punya akun? " + link("/login","<b>Masuk</b>") : "Belum punya akun? " + link("/daftar","<b>Daftar</b>")}</p>`);
+  onSubmit($("form"), ({u, p}) => daftar ? db.register(u, p) : db.login(u, p));
+}
+
+const totals = links => `<div class="stats">
+  <div class="stat"><i class="fa-solid fa-link"></i><b>${links.length}</b><span>Link</span></div>
+  <div class="stat"><i class="fa-solid fa-eye"></i><b>${links.reduce((a,l) => a + l.views, 0)}</b><span>Dilihat</span></div>
+  <div class="stat"><i class="fa-solid fa-lock-open"></i><b>${links.reduce((a,l) => a + l.unlocks, 0)}</b><span>Di-unlock</span></div></div>`;
+
+function linkCard(l, withDelete){
+  return `<article class="card">
+    <div class="row">${icoBox(destination(l))}<div class="grow"><h2>${esc(l.title)}</h2><p><b>${esc(typeText(l))}</b></p><p class="muted">${esc(shareUrl(l.code))}</p></div></div>
+    <div class="row"><span class="grow"><i class="fa-solid fa-eye"></i> <b>${l.views}</b> dilihat</span><span class="grow"><i class="fa-solid fa-lock-open"></i> <b>${l.unlocks}</b> unlock</span></div>
+    <div class="row">
+      <button class="btn grow primary" data-copy="${esc(l.code)}"><i class="fa-solid fa-copy"></i>Salin</button>
+      ${link("/u/" + l.code, `<i class="fa-solid fa-arrow-up-right-from-square"></i>Buka`, "btn grow")}
+      ${withDelete ? `<button class="btn sq red" data-del="${esc(l.code)}" aria-label="Hapus link"><i class="fa-solid fa-trash"></i></button>` : ""}
+    </div></article>`;
+}
+function bindLinkCards(){
+  $$("[data-copy]").forEach(b => b.onclick = async () => {
+    const url = shareUrl(b.dataset.copy);
+    try { await navigator.clipboard.writeText(url); toast("Link disalin."); } catch { prompt("Salin link ini:", url); }
+  });
+  $$("[data-del]").forEach(b => b.onclick = async () => {
+    if (!confirm("Hapus link ini? Pengunjung tidak bisa membukanya lagi.")) return;
+    try { await db.deleteLink(b.dataset.del); render(); } catch (e) { toast(explain(e)); }
+  });
+}
+
+async function dashboardPage(t){
+  const links = await db.myLinks(); if (t !== token) return;
+  shell(`
+    <section class="card blue">
+      <div class="row">${avatar(me, me.isAdmin)}<div class="grow"><h2>Halo, ${esc(me.username)}</h2>${me.isAdmin ? '<span><i class="fa-solid fa-circle-check"></i> Akun admin</span>' : ""}</div></div>
+      ${totals(links)}
+      ${link("/home", '<i class="fa-solid fa-plus"></i>Buat link unlock', "btn full yellow")}
+      ${me.isAdmin ? link("/admin", '<i class="fa-solid fa-chart-column"></i>Panel admin', "btn full") + link("/rating", '<i class="fa-solid fa-reply"></i>Balas atau hapus rating', "btn full") : ""}
+    </section>
+    <h2>Link terbaru</h2>
+    ${links.slice(0,3).map(l => linkCard(l)).join("") || `<p class="muted">Belum ada link. Tekan "Buat link unlock" untuk mulai.</p>`}`);
+  bindLinkCards();
+}
+
+function homePage(){
+  const row = () => `<div class="row task" style="flex-wrap:nowrap">
+    <span class="prev"><span class="ico"><i class="fa-solid fa-link"></i></span></span>
+    <div class="grow" style="display:flex;flex-direction:column;gap:6px">
+      <span class="field"><i class="fa-solid fa-link"></i><input class="turl" inputmode="url" placeholder="Link YouTube, TikTok, WA..." aria-label="Link syarat"></span>
+      <span class="field"><i class="fa-solid fa-pen"></i><input class="tlabel" maxlength="50" placeholder="Teks tombol (opsional)" aria-label="Teks tombol"></span>
+    </div>
+    <button type="button" class="btn sq rm" aria-label="Hapus syarat"><i class="fa-solid fa-xmark"></i></button></div>`;
+  shell(`
+    <h1>Buat link unlock</h1>
+    <form class="card" novalidate>
+      ${input("title","fa-heading","Judul","text",'maxlength="60" placeholder="Contoh: Preset Alight Motion"')}
+      <h2>Hasil unlock</h2>
+      <div class="seg" role="radiogroup" aria-label="Tipe hasil unlock">${[["file","fa-solid fa-file-arrow-up","File"],["drive","fa-brands fa-google-drive","Google Drive"],["link","fa-solid fa-link","Link"]]
+        .map(([v, i, t], n) => `<label><input type="radio" name="type" value="${v}" ${n ? "" : "checked"}><span><i class="${i}"></i>${t}</span></label>`).join("")}</div>
+      <div data-panel="file">
+        <label class="btn full yellow" style="flex-direction:row"><i class="fa-solid fa-upload"></i><span id="fname">Pilih file</span><input type="file" name="file" hidden></label>
+        <p class="muted">Maksimal 5 MB. File lebih besar, pakai Google Drive.</p>
+      </div>
+      <div data-panel="drive" hidden>
+        ${input("drive","fa-link","Link Google Drive","url",'placeholder="https://drive.google.com/..."')}
+        <p class="muted">Atur akses Drive jadi "Siapa saja yang memiliki link".</p>
+      </div>
+      <div data-panel="link" hidden>
+        <div class="row" style="flex-wrap:nowrap"><span id="tprev"><span class="ico"><i class="fa-solid fa-gift"></i></span></span>
+          <div class="grow">${input("target","fa-lock","Link yang mau dikunci","url",'placeholder="https://..."')}</div></div>
+      </div>
+      <h2>Syarat sebelum unlock</h2>
+      <div id="tasks" style="display:flex;flex-direction:column;gap:14px">${row()}</div>
+      <button type="button" class="btn" id="add"><i class="fa-solid fa-plus"></i>Tambah syarat</button>
+      ${input("code","fa-at","Nama link (opsional)","text",'maxlength="30" autocapitalize="none" placeholder="preset-keren"')}
+      <button type="submit" class="btn full primary"><i class="fa-solid fa-lock"></i>Buat link</button>
+    </form>
+    <div id="result"></div>`);
+  const tasks = $("#tasks");
+  tasks.addEventListener("input", e => {
+    if (!e.target.matches(".turl")) return;
+    const u = safeUrl(e.target.value);
+    $(".prev", e.target.closest(".task")).innerHTML = u ? platIcon(u) : '<span class="ico"><i class="fa-solid fa-link"></i></span>';
+  });
+  tasks.addEventListener("click", e => {
+    const b = e.target.closest(".rm");
+    if (b && tasks.children.length > 1) b.closest(".task").remove();
+  });
+  $("#add").onclick = () => tasks.children.length < 5 ? tasks.insertAdjacentHTML("beforeend", row()) : toast("Maksimal 5 syarat.");
+  $("[name=target]").oninput = e => { const u = safeUrl(e.target.value); $("#tprev").innerHTML = u ? platIcon(u) : '<span class="ico"><i class="fa-solid fa-gift"></i></span>'; };
+
+  const showType = () => { const v = $("form").elements.type.value; $$("[data-panel]").forEach(x => x.hidden = x.dataset.panel !== v); };
+  $("form").addEventListener("change", e => {
+    if (e.target.name === "type") showType();
+    if (e.target.name === "file") { const x = e.target.files[0]; $("#fname").textContent = x ? `${x.name} (${fmtSize(x.size)})` : "Pilih file"; }
+  });
+
+  onSubmit($("form"), async (f, form) => {
+    const title = f.title.trim() || fail("Isi judulnya dulu.");
+    let target = "", file = null, meta = null;
+    if (f.type === "file") {
+      file = f.file?.size ? f.file : fail("Pilih file dulu.");
+      if (file.size > MAX_FILE) fail("File maksimal 5 MB. Untuk file besar pakai Google Drive.");
+      meta = {name: cleanName(file.name), size: file.size, parts: Math.ceil(file.size / PART)};
+    } else if (f.type === "drive") {
+      target = (safeUrl(f.drive) || "").replace(/^http:/, "https:");
+      if (!isDrive(target)) fail("Masukkan link Google Drive yang benar (drive.google.com).");
+    } else target = safeUrl(f.target) || fail("Link yang mau dikunci belum benar.");
+    const list = $$(".task", tasks).filter(r => $(".turl", r).value.trim()).map(r => {
+      const url = safeUrl($(".turl", r).value) || fail("Ada link syarat yang belum benar.");
+      return {url, label: $(".tlabel", r).value.trim() || taskLabel(url)};
+    });
+    if (!list.length) fail("Tambah minimal 1 syarat.");
+    let code = f.code.trim().toLowerCase();
+    if (code && !/^[a-z0-9-]{3,30}$/.test(code)) fail("Nama link 3-30 karakter: huruf, angka, atau tanda -");
+    code ||= Array.from(crypto.getRandomValues(new Uint8Array(7)), n => "abcdefghjkmnpqrstuvwxyz23456789"[n % 31]).join("");
+    const record = {title, type: f.type, target, tasks: list, ...(meta && {file: meta})};
+    const button = $("[type=submit]", form), label = button.innerHTML;
+    if (file) button.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>Mengunggah...';
+    try { await db.createLink(code, record, file); } finally { button.innerHTML = label; }
+    form.reset(); tasks.innerHTML = row(); showType(); $("#fname").textContent = "Pilih file";
+    $("#tprev").innerHTML = '<span class="ico"><i class="fa-solid fa-gift"></i></span>';
+    $("#result").innerHTML = `<p><b><i class="fa-solid fa-circle-check"></i> Link jadi!</b></p>` + linkCard({code, ...record, views: 0, unlocks: 0});
+    bindLinkCards();
+    $("#result").scrollIntoView({behavior: "smooth"});
+  });
+}
+
+async function historyPage(t){
+  const links = await db.myLinks(); if (t !== token) return;
+  shell(`<h1>Riwayat</h1>${totals(links)}
+    ${links.map(l => linkCard(l, true)).join("") || `<div class="card center"><p>Belum ada link.</p>${link("/home","Buat link pertama","btn primary")}</div>`}`);
+  bindLinkCards();
+}
+
+const starRow = n => `<span class="stars" aria-label="${n} dari 5 bintang">${[1,2,3,4,5].map(i => `<i class="${i <= n ? "fa-solid" : "fa-regular"} fa-star"></i>`).join("")}</span>`;
+
+async function ratingPage(t){
+  const list = await db.ratings();
+  const ids = [...new Set(list.flatMap(r => [r.uid, r.replyBy]).filter(Boolean))];
+  const people = Object.fromEntries(await Promise.all(ids.map(async id => [id, await db.getUser(id)])));
+  if (t !== token) return;
+  const mine = me && list.find(r => r.uid === me.uid);
+  const avg = list.length ? (list.reduce((a,r) => a + r.stars, 0) / list.length).toFixed(1) : "-";
+  shell(`
+    <h1>Rating web</h1>
+    <div class="row"><b style="font-size:2rem">${avg}</b>${starRow(Math.round(+avg || 0))}<span class="muted">${list.length} ulasan</span></div>
+    ${!me ? `<div class="card center"><p>Masuk dulu untuk memberi rating.</p>${link("/login","Masuk","btn primary")}</div>` : me.isAdmin ? "" : `
+    <form class="card" id="rate">
+      <h2>${mine ? "Ubah ratingmu" : "Beri rating"}</h2>
+      <div class="stars">${[1,2,3,4,5].map(i => `<button type="button" data-star="${i}" aria-label="${i} bintang"><i class="fa-star"></i></button>`).join("")}</div>
+      <label>Ulasan<span class="field"><textarea name="text" maxlength="3000" placeholder="Tulis terserah kamu...">${esc(mine?.text || "")}</textarea></span></label>
+      <span class="muted" id="count"></span>
+      <button type="submit" class="btn full primary"><i class="fa-solid fa-paper-plane"></i>Kirim rating</button>
+    </form>`}
+    ${list.map(r => `
+      <article class="card">
+        <div class="row">${avatar(people[r.uid])}<div class="grow"><b>${esc(people[r.uid].username)}</b><div>${starRow(r.stars)}</div></div>
+          <span class="muted">${new Date(r.updatedAt).toLocaleDateString("id-ID")}</span></div>
+        <p style="white-space:pre-wrap">${esc(r.text)}</p>
+        ${r.reply ? `<div class="reply"><div class="row">${avatar(people[r.replyBy], true)}<b>${ADMIN_NAME} <i class="fa-solid fa-circle-check" style="color:var(--blue)"></i></b></div><p style="white-space:pre-wrap">${esc(r.reply)}</p></div>` : ""}
+        ${me?.isAdmin ? `<form class="replyform" data-uid="${esc(r.uid)}" style="display:flex;flex-direction:column;gap:10px">
+          <span class="field"><textarea name="reply" required maxlength="1500" aria-label="Balasan" placeholder="Tulis balasan...">${esc(r.reply || "")}</textarea></span>
+          <div class="row"><button type="submit" class="btn primary grow"><i class="fa-solid fa-reply"></i>Kirim balasan</button>
+          <button type="button" class="btn red" data-rm="${esc(r.uid)}"><i class="fa-solid fa-trash"></i>Hapus</button></div></form>` : ""}
+      </article>`).join("") || '<p class="muted">Belum ada ulasan. Jadi yang pertama!</p>'}`);
+
+  const form = $("#rate");
+  if (form) {
+    let stars = mine?.stars || 0;
+    const paint = () => $$("[data-star] i", form).forEach((i, n) => i.className = (n < stars ? "fa-solid" : "fa-regular") + " fa-star");
+    const ta = $("textarea", form);
+    const count = () => $("#count").textContent = `${words(ta.value)} / 300 kata`;
+    paint(); count(); ta.oninput = count;
+    $$("[data-star]", form).forEach(b => b.onclick = () => { stars = +b.dataset.star; paint(); });
+    onSubmit(form, async ({text}) => {
+      if (!stars) fail("Pilih bintangnya dulu.");
+      if (words(text) > 300) fail("Maksimal 300 kata.");
+      await db.saveRating({stars, text: text.trim()});
+      toast("Rating terkirim."); render();
+    });
+  }
+  $$(".replyform").forEach(f => onSubmit(f, async ({reply}) => { await db.reply(f.dataset.uid, reply.trim()); toast("Balasan terkirim."); render(); }));
+  $$("[data-rm]").forEach(b => b.onclick = async () => {
+    if (!confirm("Hapus ulasan ini?")) return;
+    try { await db.deleteRating(b.dataset.rm); render(); } catch (e) { toast(explain(e)); }
+  });
+}
+
+async function adminPage(t){
+  const s = await db.stats(); if (t !== token) return;
+  const n = x => x.toLocaleString("id-ID");
+  const users = s.users.filter(u => u.username !== ADMIN_NAME).sort((a,b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const sum = field => s.links.reduce((a,l) => a + (l[field] || 0), 0);
+  const visits = Object.values(s.visits).reduce((a,v) => a + v, 0);
+  const avg = s.ratings.length ? (s.ratings.reduce((a,r) => a + r.stars, 0) / s.ratings.length).toFixed(1) : "-";
+  const waiting = s.ratings.filter(r => !r.reply).length;
+  const week = [...Array(7)].map((_, i) => {
+    const d = new Date(); d.setHours(12,0,0,0); d.setDate(d.getDate() - 6 + i);
+    const k = dayKey(d), on = x => x.createdAt && dayKey(x.createdAt) === k;
+    return {name: d.toLocaleDateString("id-ID", {weekday: "short"}), date: d.toLocaleDateString("id-ID", {day: "numeric", month: "short"}),
+      visits: s.visits[k] || 0, users: users.filter(on).length, links: s.links.filter(on).length};
+  });
+  const top = Math.max(1, ...week.map(d => d.visits)), peak = week.findIndex(d => d.visits === top);
+  const tile = (icon, value, label) => `<div class="stat"><i class="fa-solid ${icon}"></i><b>${value}</b><span>${label}</span></div>`;
+  shell(`
+    <h1>Panel admin</h1>
+    ${LOCAL ? `<p class="card yellow"><span><i class="fa-solid fa-circle-info"></i> Database belum disambungkan, jadi angka ini cuma dari HP ini.</span></p>` : ""}
+    <div class="stats">
+      ${tile("fa-users", n(users.length), "Akun")}${tile("fa-person-walking", n(visits), "Kunjungan")}${tile("fa-link", n(s.links.length), "Link")}
+      ${tile("fa-eye", n(sum("views")), "Dilihat")}${tile("fa-lock-open", n(sum("unlocks")), "Di-unlock")}${tile("fa-star", avg, n(s.ratings.length) + " rating")}
+    </div>
+    ${link("/rating", `<i class="fa-solid fa-reply"></i>Balas atau hapus rating${waiting ? ` (${waiting} belum dibalas)` : ""}`, "btn full primary")}
+    <section class="card">
+      <h2>7 hari terakhir</h2>
+      <p class="muted" id="tip" aria-live="polite">Kunjungan per hari. Satu HP dihitung sekali sehari.</p>
+      <div class="chart">${week.map((d,i) => `<button type="button" class="col" data-tip="${d.date}: ${d.visits} kunjungan" aria-label="${d.date}: ${d.visits} kunjungan">
+        <b>${d.visits && (i === 6 || i === peak) ? n(d.visits) : ""}</b>
+        <span class="plot"><span style="height:${d.visits ? Math.max(4, d.visits / top * 100) : 0}%"></span></span>
+        <small>${d.name}</small></button>`).join("")}</div>
+      <table><thead><tr><th>Tanggal</th><th>Kunjungan</th><th>Akun baru</th><th>Link baru</th></tr></thead>
+        <tbody>${[...week].reverse().map(d => `<tr><td>${d.date}</td><td>${n(d.visits)}</td><td>${n(d.users)}</td><td>${n(d.links)}</td></tr>`).join("")}</tbody></table>
+    </section>
+    <section class="card">
+      <h2>Akun terdaftar (${n(users.length)})</h2>
+      ${users.slice(0,100).map(u => `<div class="row account" style="flex-wrap:nowrap">${avatar(u)}<div class="grow"><b>${esc(u.username)}</b>
+        <p class="muted">${n(s.links.filter(l => l.owner === u.uid).length)} link, daftar ${u.createdAt ? new Date(u.createdAt).toLocaleDateString("id-ID") : "-"}</p></div></div>`).join("") || '<p class="muted">Belum ada akun yang daftar.</p>'}
+      ${users.length > 100 ? '<p class="muted">Menampilkan 100 akun terbaru.</p>' : ""}
+    </section>`);
+  $$(".col").forEach(b => b.onclick = b.onpointerenter = b.onfocus = () => $("#tip").textContent = b.dataset.tip);
+}
+
+function shrink(file){
+  return new Promise((res, rej) => {
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => {
+      const c = document.createElement("canvas"), s = Math.min(img.width, img.height);
+      c.width = c.height = 192;
+      const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0,0,192,192);
+      x.drawImage(img, (img.width - s)/2, (img.height - s)/2, s, s, 0, 0, 192, 192);
+      URL.revokeObjectURL(url); res(c.toDataURL("image/jpeg", .82));
+    };
+    img.onerror = () => rej(new Error("File itu bukan gambar yang bisa dibaca."));
+    img.src = url;
+  });
+}
+function profilePage(){
+  shell(`
+    <h1>Profil</h1>
+    <section class="card center">
+      ${avatar(me, me.isAdmin, "big")}
+      <label class="btn yellow" style="flex-direction:row"><i class="fa-solid fa-camera"></i>Ganti foto<input type="file" id="photo" accept="image/*" hidden></label>
+    </section>
+    <section class="card">
+      <label>Username<span class="field"><i class="fa-solid fa-at"></i><input value="${esc(me.username)}" disabled></span></label>
+      <p class="muted"><i class="fa-solid fa-thumbtack"></i> Username bersifat permanen.</p>
+    </section>
+    <form class="card">
+      <h2>Ubah sandi</h2>
+      ${input("old","fa-lock","Sandi lama","password",'required autocomplete="current-password"')}
+      ${input("neu","fa-key","Sandi baru (min. 6)","password",'required minlength="6" autocomplete="new-password"')}
+      <button type="submit" class="btn full primary"><i class="fa-solid fa-floppy-disk"></i>Simpan sandi</button>
+    </form>`);
+  $("#photo").onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    try { await db.setPhoto(await shrink(f)); toast("Foto diperbarui."); } catch (err) { toast(explain(err)); }
+  };
+  const form = $("form");
+  onSubmit(form, async ({old, neu}) => { await db.changePassword(old, neu); form.reset(); toast("Sandi diganti."); });
+}
+
+function featurePage(){
+  const f = [["fa-link","Link unlock","Kunci file, Google Drive, atau link dengan sampai 5 syarat."],
+    ["fa-icons","Ikon otomatis","Ikon mengikuti platform: YouTube, TikTok, WhatsApp, dan lainnya."],
+    ["fa-chart-simple","Statistik","Lihat berapa kali link dilihat dan di-unlock."],
+    ["fa-star","Rating","Beri bintang dan ulasan, admin bisa membalas."],
+    ["fa-circle-user","Profil","Pasang foto profil dan ubah sandi."]];
+  shell(`<h1>Fitur</h1>${f.map(([i,t,d]) => `<div class="card"><div class="row" style="flex-wrap:nowrap"><span class="ico violet"><i class="fa-solid ${i}"></i></span><div class="grow"><h2>${t}</h2><p class="muted">${d}</p></div></div></div>`).join("")}
+    ${link(me ? "/home" : "/daftar", '<i class="fa-solid fa-rocket"></i>Mulai sekarang', "btn full primary")}`);
+}
+
+async function unlockPage(code, t){
+  const l = await db.getLink(code); if (t !== token) return;
+  if (!l) return shell(`<div class="card center"><i class="fa-solid fa-link-slash fa-3x"></i><h1>Link tidak ditemukan</h1><p class="muted">Mungkin sudah dihapus pembuatnya.</p>${link("/","Ke beranda","btn primary")}</div>`, true);
+  const owner = await db.getUser(l.owner); if (t !== token) return;
+  const once = (store, key, field) => {
+    try { if (store.getItem(key)) return; store.setItem(key, "1"); } catch {}
+    db.bump(code, field).catch(console.warn);
+  };
+  once(window.sessionStorageSafe, "v_" + code, "views");
+
+  const tasks = l.tasks.map(x => ({...x, url: safeUrl(x.url)})).filter(x => x.url);
+  const isFile = l.type === "file", target = isFile ? null : safeUrl(l.target), dest = destination(l);
+  shell(`
+    <div class="lock" id="lock" style="color:${dest.color}" title="${esc(dest.name)}"><i class="${dest.icon}"></i>${dest.favicon && dest.host ? `<img src="${favicon(dest.host)}" alt="" onerror="this.remove()">` : ""}<span class="badge"><i class="fa-solid fa-lock"></i></span></div>
+    <div class="center" style="display:flex;flex-direction:column;gap:10px">
+      <h1>${esc(l.title)}</h1>
+      <div class="row center">${avatar(owner, owner.username === ADMIN_NAME)}<span>oleh <b>${esc(owner.username)}</b></span></div>
+    </div>
+    <div class="bar"><div id="bar" style="width:0"></div></div>
+    <p class="center muted" id="info">Selesaikan ${tasks.length} syarat untuk membuka ${isFile ? "file ini" : "link " + esc(dest.name)}.</p>
+    ${tasks.map((x, i) => `<div class="step" id="s${i}">${platIcon(x.url)}<b class="grow">${esc(x.label)}</b>
+      <a class="btn primary" data-i="${i}" href="${esc(x.url)}" target="_blank" rel="noopener"><i class="fa-solid fa-arrow-up-right-from-square"></i>Buka</a></div>`).join("")}
+    <button class="btn full green" id="unlock" disabled><i class="fa-solid fa-lock"></i>Unlock</button>
+    <p class="center muted">${link("/home", '<i class="fa-solid fa-plus"></i> Buat link unlock kamu sendiri')}</p>`, true);
+
+  const started = {}, done = new Set();
+  async function prepareFile(){
+    try {
+      const blob = await db.getFile(code, l.file), a = $("#get");
+      if (t !== token || !a) return;
+      // selalu diunduh, tidak pernah dibuka sebagai halaman web
+      a.href = URL.createObjectURL(new Blob([blob], {type: "application/octet-stream"}));
+      a.download = cleanName(l.file.name);
+      a.innerHTML = `<i class="fa-solid fa-download"></i>Unduh file (${fmtSize(l.file.size)})`;
+    } catch (e) {
+      toast(explain(e));
+      const a = $("#get"); if (a) a.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i>File gagal dimuat';
+    }
+  }
+  $$("[data-i]").forEach(a => a.addEventListener("click", () => {
+    const i = +a.dataset.i;
+    if (!done.has(i)) started[i] ||= Date.now();
+  }));
+  clearInterval(timer);
+  timer = setInterval(() => {
+    for (const i in started) {
+      if (done.has(+i)) continue;
+      const a = $(`[data-i="${i}"]`), left = WAIT - Math.floor((Date.now() - started[i]) / 1000);
+      if (left > 0) a.innerHTML = `<i class="fa-solid fa-hourglass-half"></i>${left} dtk`;
+      else if (!document.hidden) {
+        done.add(+i);
+        $("#s" + i).classList.add("done");
+        a.innerHTML = `<i class="fa-solid fa-check"></i>Selesai`;
+        $("#bar").style.width = done.size / tasks.length * 100 + "%";
+        $("#info").textContent = `${done.size} dari ${tasks.length} syarat selesai.`;
+        if (done.size === tasks.length) $("#unlock").disabled = false;
+      }
+    }
+  }, 250);
+  $("#unlock").onclick = () => {
+    if (done.size < tasks.length || !(isFile || target)) return;
+    $("#lock").classList.add("open");
+    $("#lock .badge").innerHTML = '<i class="fa-solid fa-lock-open"></i>';
+    $("#unlock").outerHTML = isFile
+      ? `<a class="btn full green" id="get"><i class="fa-solid fa-spinner fa-spin"></i>Menyiapkan file...</a>`
+      : `<a class="btn full green" href="${esc(target)}" rel="noopener noreferrer" target="_blank"><i class="${dest.icon}"></i>Buka ${esc(dest.name)}</a>`;
+    $("#info").textContent = isFile ? "File sudah terbuka." : "Link sudah terbuka.";
+    if (isFile) prepareFile();
+    once(window.localStorageSafe, "u_" + code, "unlocks");
+  };
+}
+const safeStore = name => ({
+  getItem: k => { try { return window[name].getItem(k); } catch { return mem[name + k]; } },
+  setItem: (k, v) => { mem[name + k] = v; try { window[name].setItem(k, v); } catch {} }
+});
+window.sessionStorageSafe = safeStore("sessionStorage");
+window.localStorageSafe = safeStore("localStorage");
+
+/* ---------- pengatur halaman ---------- */
+async function render(){
+  const t = ++token;
+  clearInterval(timer);
+  let p = path();
+  try {
+    const u = p.match(/^\/u\/([a-z0-9-]+)$/i);
+    if (u) return await unlockPage(u[1].toLowerCase(), t);
+    if (!popupShown) popup();
+    const priv = ["/dashboard","/home","/riwayat","/profil","/admin"];
+    if (p === "/") return go(me ? "/dashboard" : "/login", true);
+    if (!me && priv.includes(p)) { nextPath = p; return go("/login", true); }
+    if (me && (p === "/login" || p === "/daftar")) { const n = nextPath || "/dashboard"; nextPath = null; return go(n, true); }
+    if (p === "/admin" && !me.isAdmin) return go("/dashboard", true);
+    const pages = {"/login": () => authPage(false), "/daftar": () => authPage(true), "/dashboard": dashboardPage, "/home": homePage,
+      "/riwayat": historyPage, "/rating": ratingPage, "/fitur": featurePage, "/menu": featurePage, "/profil": profilePage, "/admin": adminPage};
+    if (!pages[p]) return go("/", true);
+    await pages[p](t);
+  } catch (e) {
+    console.error(e); toast(explain(e));
+    if (t === token) shell(`<div class="card center"><p>Halaman gagal dimuat.</p><button class="btn primary" onclick="location.reload()">Muat ulang</button></div>`);
+  }
+}
+
+/* ---------- mulai ---------- */
+const loadingDone = new Promise(r => setTimeout(r, LOADING));
+$("#app").innerHTML = '<main class="center"><i class="fa-solid fa-spinner fa-spin fa-2x"></i></main>';
+try {
+  await detectRouting();
+  db = LOCAL ? localStore() : await firebaseStore();
+  const today = dayKey(Date.now()); // kunjungan: satu HP dihitung sekali sehari
+  if (ls.get("ud_visit") !== today) { ls.set("ud_visit", today); db.visit(today).catch(console.warn); }
+  await loadingDone; // halaman dan popup baru muncul setelah loading selesai
+  await db.init(user => {
+    $("#splash")?.remove();
+    const loggedOut = me && !user; me = user;
+    if (loggedOut) { nextPath = null; return go("/login", true); }
+    render();
+  });
+} catch (e) {
+  console.error(e);
+  $("#splash")?.remove();
+  $("#app").innerHTML = '<main><div class="card">Gagal tersambung ke database. Cek internet dan FIREBASE_CONFIG, lalu muat ulang.</div></main>';
+}
+</script>
+</body>
+</html>
